@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, urljoin
 
 import httpx
 
@@ -17,6 +17,8 @@ class HostClient:
     """Only makes outbound requests from the Pi to the configured host."""
 
     def __init__(self, settings: AgentSettings, client: httpx.Client | None = None) -> None:
+        if settings.cf_access_client_id or settings.cf_access_client_secret:
+            settings.validate()
         self._settings = settings
         self._client = client or httpx.Client(
             timeout=settings.request_timeout_seconds,
@@ -31,6 +33,7 @@ class HostClient:
             self._url(f"/api/v1/displays/{self._display_path}/desired"),
             params={"current_revision": current_revision},
             headers=self._headers(),
+            follow_redirects=False,
         )
         if response.status_code == httpx.codes.NO_CONTENT:
             return None
@@ -43,7 +46,9 @@ class HostClient:
         return DesiredState.from_mapping(payload)
 
     def download_artifact(self, descriptor: ArtifactDescriptor, spool: AgentSpool) -> Path:
-        with self._client.stream("GET", self._url(descriptor.url), headers=self._headers()) as response:
+        with self._client.stream(
+            "GET", self._url(descriptor.url), headers=self._headers(), follow_redirects=False
+        ) as response:
             response.raise_for_status()
             return spool.install_download(descriptor, response.iter_bytes())
 
@@ -51,6 +56,7 @@ class HostClient:
         response = self._client.post(
             self._url(f"/api/v1/displays/{self._display_path}/heartbeat"),
             headers=self._headers(),
+            follow_redirects=False,
             json={
                 "current_revision": current_revision,
                 "last_successful_artifact_sha256": artifact_sha256,
@@ -71,6 +77,7 @@ class HostClient:
         response = self._client.post(
             self._url(f"/api/v1/displays/{self._display_path}/jobs/{quote(job_id, safe='')}/{event.value}"),
             headers=self._headers(),
+            follow_redirects=False,
             json={
                 "event": event.value,
                 "completed_revision": revision if event is JobEvent.COMPLETED else None,
@@ -86,10 +93,19 @@ class HostClient:
         return quote(self._settings.display_id, safe="")
 
     def _headers(self) -> dict[str, str]:
+        headers = {}
         token = self._settings.device_token
-        return {"Authorization": f"Bearer {token}"} if token else {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if self._settings.cf_access_client_id:
+            headers["CF-Access-Client-Id"] = self._settings.cf_access_client_id
+            headers["CF-Access-Client-Secret"] = self._settings.cf_access_client_secret
+        return headers
 
     def _url(self, path: str) -> str:
-        if urlsplit(path).scheme:
-            return path
-        return urljoin(self._settings.base_url + "/", path.lstrip("/"))
+        base = httpx.URL(self._settings.base_url)
+        url = httpx.URL(urljoin(self._settings.base_url + "/", path))
+        # Never forward credentials to a different origin, including HTTPS downgrades.
+        if (url.scheme, url.host, url.port) != (base.scheme, base.host, base.port):
+            raise ValueError("Cross-origin host API request is not allowed")
+        return str(url)
